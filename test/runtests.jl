@@ -544,6 +544,59 @@ end
     end
 end
 
+@testset "generated client request bodies" begin
+    o = OpenAPI.obj
+    body(ct, schema) = o("required" => true, "content" => o(ct => o("schema" => schema)))
+    post(id, rb; responses=o("200" => o("description" => "ok"))) =
+        o("post" => o("operationId" => id, "requestBody" => rb, "responses" => responses))
+    W = o("type" => "object", "properties" => o("id" => o("type" => "integer")))
+    Wref = o("\$ref" => "#/components/schemas/W")
+    doc = o("openapi" => "3.1.0", "info" => o("title" => "bodies", "version" => "1"),
+        "paths" => o(
+            "/form" => post("form", body("application/x-www-form-urlencoded", Wref)),
+            "/multi" => post("multi", body("multipart/form-data", o("type" => "object"))),
+            "/bin" => post("bin", body("application/octet-stream", o("type" => "string", "format" => "binary"))),
+            # JSON is chosen over an earlier-listed XML type, for the request and the response
+            "/pick" => post("pick", o("content" => o("application/xml" => o("schema" => Wref), "application/json" => o("schema" => Wref)));
+                responses=o("200" => o("description" => "ok", "content" => o(
+                    "application/xml" => o("schema" => Wref), "application/problem+json" => o("schema" => Wref)))))),
+        "components" => o("schemas" => o("W" => W)))
+
+    server = HTTP.serve!(recordrequest, "127.0.0.1", 0; listenany=true)
+    try
+        C = loadclient(doc, "http://127.0.0.1:$(HTTP.port(server))"; name="BodyClient")
+        Base.invokelatest() do
+            C.form(Dict("name" => "a b", "tags" => ["x", "y"]))
+            r = RECORDED[]
+            @test r.headers["content-type"] == "application/x-www-form-urlencoded"
+            @test Set(split(r.body, '&')) == Set(["name=a%20b", "tags=x", "tags=y"])
+            C.form(C.W(3))
+            @test RECORDED[].body == "id=3"
+
+            C.multi(Dict("file" => UInt8[0x00, 0xff], "tags" => ["x", "y"], "meta" => Dict("k" => 1)))
+            r = RECORDED[]
+            @test startswith(r.headers["content-type"], "multipart/form-data; boundary=")
+            @test count("name=\"tags\"", r.body) == 2
+            @test occursin("\0\xff", r.body)
+            @test occursin("{\"k\":1}", r.body)
+
+            C.bin(UInt8[0x00, 0x01, 0xff])
+            r = RECORDED[]
+            @test codeunits(r.body) == UInt8[0x00, 0x01, 0xff]
+            @test r.headers["content-type"] == "application/octet-stream"
+
+            REPLY[] = """{"id": 9}"""
+            res = C.pick(C.W(4))
+            @test res isa C.W && res.id == 9
+            @test RECORDED[].headers["content-type"] == "application/json"
+            @test RECORDED[].body == """{"id":4}"""
+        end
+    finally
+        REPLY[] = "{}"
+        close(server)
+    end
+end
+
 @testset "Servo integration end-to-end" begin
     router = ROUTER
 
