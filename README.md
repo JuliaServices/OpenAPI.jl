@@ -62,9 +62,10 @@ summary = SoleilClient.simulate(40.76, -111.89; system_capacity_kw=8.0)
 ```
 
 The generated module defines one typed function per operation (path parameters
-positional, request body last positional, query parameters as keywords — 
-required ones without defaults, optional ones defaulting to `nothing` and
-omitted from the request), a struct per object schema for typed responses,
+positional, request body last positional, query/header/cookie parameters as
+keywords — required ones without defaults, optional ones defaulting to
+`nothing` and omitted from the request — each serialized by its OpenAPI
+`style`/`explode`), a struct per object schema for typed responses,
 `server!`/`authorization!` configuration, and an `ApiError` thrown for any
 error status.
 

@@ -5,7 +5,8 @@ const METHODS = (:GET, :POST, :PUT, :DELETE, :PATCH, :HEAD, :OPTIONS, :TRACE, :Q
 
 One path or query parameter of an [`Operation`](@ref): `location` is `:path` or
 `:query`, `type` is the Julia type the value coerces to (drives the emitted
-schema).
+schema). An array-typed query parameter is documented as comma-separated
+(`style: form`, `explode: false`, e.g. `ids=1,2`).
 """
 struct Param
     name::String
@@ -96,6 +97,19 @@ function pathplaceholders(path::AbstractString)
     return names
 end
 
+function paramobject(reg::SchemaRegistry, p::Param)
+    schema = schemaof(reg, p.type)
+    o = obj("name" => p.name, "in" => string(p.location), "required" => p.required, "schema" => schema)
+    # array query values travel comma-separated in one parameter (`ids=1,2`), as
+    # Servo reads them and generated clients send them; the specification's
+    # default for query arrays is one parameter per element (`ids=1&ids=2`)
+    if p.location == :query && get(schema, "type", nothing) == "array"
+        o["style"] = "form"
+        o["explode"] = false
+    end
+    return o
+end
+
 # the stable error envelope Servo apps emit; also a reasonable generic default
 errorschema() = obj(
     "type" => "object",
@@ -145,10 +159,7 @@ function document(ops::Vector{Operation}; title::AbstractString="API",
         o = obj("operationId" => id)
         isempty(op.summary) || (o["summary"] = op.summary)
         if !isempty(op.params)
-            o["parameters"] = Any[
-                obj("name" => p.name, "in" => string(p.location),
-                    "required" => p.required, "schema" => schemaof(reg, p.type))
-                for p in op.params]
+            o["parameters"] = Any[paramobject(reg, p) for p in op.params]
         end
         if op.bodytype !== nothing
             o["requestBody"] = obj("required" => true,
