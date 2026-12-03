@@ -183,11 +183,50 @@ end
     @test_throws ArgumentError OpenAPI.read("""{"openapi": "2.0", "info": {}}""")
     @test_throws ArgumentError OpenAPI.read("""{"openapi": "3.1.0"}""")
     @test_throws ArgumentError OpenAPI.read("definitely not a document")
-    e = @test_throws ArgumentError OpenAPI.validate(
-        OpenAPI.obj("openapi" => "3.2.0",
-            "info" => OpenAPI.obj("title" => "t", "version" => "1"),
-            "paths" => OpenAPI.obj("/x" => OpenAPI.obj("get" => OpenAPI.obj()))))
+    # 3.0 requires responses on every operation; 3.1 and 3.2 do not
+    noresponses(v) = OpenAPI.obj("openapi" => v,
+        "info" => OpenAPI.obj("title" => "t", "version" => "1"),
+        "paths" => OpenAPI.obj("/x" => OpenAPI.obj("get" => OpenAPI.obj("operationId" => "f"))))
+    e = @test_throws ArgumentError OpenAPI.validate(noresponses("3.0.3"))
     @test occursin("responses", e.value.msg)
+    @test OpenAPI.validate(noresponses("3.1.0")) isa JSON.Object
+    @test OpenAPI.validate(noresponses("3.2.0")) isa JSON.Object
+end
+
+@testset "validate accepts extensions and references" begin
+    ok = OpenAPI.obj("200" => OpenAPI.obj("description" => "ok"))
+    valid(v, paths; components=OpenAPI.obj()) = OpenAPI.obj("openapi" => v,
+        "info" => OpenAPI.obj("title" => "t", "version" => "1"), "paths" => paths,
+        "components" => components)
+    for v in ("3.0.3", "3.1.0", "3.2.0")
+        # `x-` extensions on Paths, Path Item, and Responses objects
+        @test OpenAPI.validate(valid(v, OpenAPI.obj("x-meta" => true,
+            "/x" => OpenAPI.obj("x-internal" => true,
+                "get" => OpenAPI.obj("responses" => OpenAPI.obj("200" => OpenAPI.obj("description" => "ok"), "x-note" => "hi")))))) isa JSON.Object
+        # a Reference Object stands in for a response (it has no description of its own)
+        @test OpenAPI.validate(valid(v, OpenAPI.obj("/r" => OpenAPI.obj("get" => OpenAPI.obj(
+                "responses" => OpenAPI.obj("200" => OpenAPI.obj("\$ref" => "#/components/responses/OK")))));
+            components=OpenAPI.obj("responses" => OpenAPI.obj("OK" => OpenAPI.obj("description" => "ok"))))) isa JSON.Object
+        # a Reference Object stands in for a path item
+        @test OpenAPI.validate(valid(v, OpenAPI.obj("/p" => OpenAPI.obj("\$ref" => "#/components/pathItems/P")))) isa JSON.Object
+        # a Responses object holding only extensions has no responses
+        @test_throws ArgumentError OpenAPI.validate(valid(v, OpenAPI.obj("/x" => OpenAPI.obj(
+            "get" => OpenAPI.obj("responses" => OpenAPI.obj("x-note" => "hi"))))))
+        # malformed shapes are ArgumentErrors, not Base exceptions
+        @test_throws ArgumentError OpenAPI.validate(valid(v, OpenAPI.obj("/x" => OpenAPI.obj(
+            "get" => OpenAPI.obj("responses" => OpenAPI.obj("200" => "ok"))))))
+        @test_throws ArgumentError OpenAPI.validate(valid(v, OpenAPI.obj("/x" => true)))
+        @test_throws ArgumentError OpenAPI.validate(valid(v, OpenAPI.obj("/x" => OpenAPI.obj("get" => true))))
+    end
+    # response descriptions: required through 3.1, optional in 3.2
+    nodesc(v) = valid(v, OpenAPI.obj("/x" => OpenAPI.obj("get" => OpenAPI.obj("responses" => OpenAPI.obj("204" => OpenAPI.obj())))))
+    @test_throws ArgumentError OpenAPI.validate(nodesc("3.0.3"))
+    @test_throws ArgumentError OpenAPI.validate(nodesc("3.1.0"))
+    @test OpenAPI.validate(nodesc("3.2.0")) isa JSON.Object
+    # clients generate from documents with extensions and without responses
+    src = OpenAPI.client(valid("3.1.0", OpenAPI.obj("x-meta" => true,
+        "/x" => OpenAPI.obj("x-internal" => true, "get" => OpenAPI.obj("operationId" => "getx")))))
+    @test occursin("function getx(", src)
 end
 
 @testset "client generation (static)" begin

@@ -30,35 +30,56 @@ parse(s::AbstractString) = validate(JSON.parse(s))
 
 Structural validation of an OpenAPI document (works on both parsed and
 freshly-built documents): spec version, required `info` fields, `paths` shape,
-known methods, and that every operation has responses with descriptions.
-Throws `ArgumentError` on the first problem; returns the document otherwise.
+known methods, and response shape. Specification extensions (`x-` keys) are
+allowed wherever the specification allows them, and Reference Objects
+(`{"\$ref": ...}`) stand in for path items and responses. Version-specific
+rules follow the document's `openapi` version: 3.0 requires `responses` on every
+operation, 3.0 and 3.1 require a `description` on every response, and 3.2
+requires neither. Throws `ArgumentError` on the first problem; returns the
+document otherwise.
 """
 function validate(doc)
-    doc isa JSON.Object || doc isa AbstractDict ||
+    doc isa AbstractDict ||
         throw(ArgumentError("expected a JSON object document, got $(typeof(doc))"))
     v = get(doc, "openapi", nothing)
     v isa AbstractString && startswith(v, "3.") ||
         throw(ArgumentError("not an OpenAPI 3.x document: `openapi` = $(repr(v))"))
+    responsesrequired = startswith(v, "3.0.")
+    descriptionrequired = startswith(v, "3.0.") || startswith(v, "3.1.")
     info = get(doc, "info", nothing)
-    info !== nothing || throw(ArgumentError("missing required `info` object"))
+    info isa AbstractDict || throw(ArgumentError("missing required `info` object"))
     get(info, "title", nothing) isa AbstractString ||
         throw(ArgumentError("missing required `info.title`"))
     get(info, "version", nothing) isa AbstractString ||
         throw(ArgumentError("missing required `info.version`"))
     paths = get(doc, "paths", nothing)
     paths === nothing && return doc  # valid: a doc may have no paths
+    paths isa AbstractDict || throw(ArgumentError("`paths` must be an object"))
     methodnames = Set(lowercase(string(m)) for m in METHODS)
     for (path, item) in pairs(paths)
+        isextension(path) && continue
         startswith(String(path), "/") ||
             throw(ArgumentError("path `$path` must start with '/'"))
+        item isa AbstractDict || throw(ArgumentError("path `$path` must be an object"))
         for (key, op) in pairs(item)
-            key in ("summary", "description", "parameters", "servers") && continue
+            (key in PATH_ITEM_FIELDS || isextension(key)) && continue
             key in methodnames ||
                 throw(ArgumentError("path `$path`: unknown operation method `$key`"))
+            op isa AbstractDict || throw(ArgumentError("operation `$key $path` must be an object"))
             responses = get(op, "responses", nothing)
-            responses !== nothing && !isempty(responses) ||
+            if responses === nothing
+                responsesrequired || continue
+                throw(ArgumentError("operation `$key $path` has no responses"))
+            end
+            responses isa AbstractDict ||
+                throw(ArgumentError("`responses` of `$key $path` must be an object"))
+            any(!isextension, keys(responses)) ||
                 throw(ArgumentError("operation `$key $path` has no responses"))
             for (status, resp) in pairs(responses)
+                isextension(status) && continue
+                resp isa AbstractDict ||
+                    throw(ArgumentError("response `$status` of `$key $path` must be an object"))
+                (haskey(resp, "\$ref") || !descriptionrequired) && continue
                 get(resp, "description", nothing) isa AbstractString ||
                     throw(ArgumentError("response `$status` of `$key $path` is missing its required description"))
             end
@@ -66,3 +87,10 @@ function validate(doc)
     end
     return doc
 end
+
+# Path Item fields that are not operations (`additionalOperations` is OpenAPI 3.2's
+# map of non-standard methods, which this package does not generate calls for).
+const PATH_ITEM_FIELDS = ("\$ref", "summary", "description", "parameters", "servers", "additionalOperations")
+
+# Specification extensions: `x-`-prefixed keys, allowed in most OpenAPI objects.
+isextension(key) = startswith(String(key), "x-")
