@@ -23,10 +23,10 @@ const RESERVED_NAMES = Set([
     # defined by the generated module
     "SERVER", "server!", "TOKEN", "TOKENS", "SCHEMES", "authorization!", "_authorize!", "ApiError",
     "_str", "_enc", "_isobject", "_fields", "_addquery!", "_simple", "_pathvalue", "_addheader!",
-    "_addcookie!",
+    "_addcookie!", "_formbody", "_part", "_multipartbody", "_rawbody",
     # modules and Base/Core names the generated code uses
     "HTTP", "JSON", "Dates", "Base", "Core", "Any", "AbstractDict", "AbstractString",
-    "AbstractVector", "Bool", "Dict", "Exception", "Float64", "IO", "Int", "Int32", "Int64",
+    "AbstractVector", "Bool", "Dict", "Exception", "Float64", "IO", "Int", "Int32", "Int64", "UInt8",
     "NamedTuple", "Nothing", "Pair", "Ref", "String", "Tuple", "Union", "Vector", "any", "delete!",
     "fieldnames", "foreach", "get", "getfield", "isa", "isempty", "join", "lowercase", "map",
     "nothing", "pairs", "parentmodule", "print", "push!", "rstrip", "something", "string", "throw",
@@ -239,6 +239,22 @@ function paramstyle(p)
     return style, explode isa Bool ? explode : style == "form"
 end
 
+# `application/json` and structured-syntax `+json` types (`application/problem+json`)
+function isjsonmedia(ct::AbstractString)
+    base = lowercase(strip(first(split(ct, ';'))))
+    return base == "application/json" || endswith(base, "+json")
+end
+
+# The media type a client uses from a content map: the first JSON one, else the first.
+function pickmedia(content)
+    isempty(content) && return nothing
+    for (ct, media) in pairs(content)
+        isjsonmedia(String(ct)) && return (String(ct), media)
+    end
+    ct, media = first(pairs(content))
+    return (String(ct), media)
+end
+
 function successresponse(doc, op)
     responses = something(_get(op, "responses"), obj())
     for (status, resp) in pairs(responses)
@@ -294,11 +310,12 @@ function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitempara
     bodytype = "Any"
     bodyct = "application/json"
     if requestbody !== nothing
-        content = something(_get(requestbody, "content"), obj())
-        for (ct, media) in pairs(content)
-            bodyct = String(ct)
-            bodytype = juliatype(_get(media, "schema"), typemap, usedates)
-            break
+        media = pickmedia(something(_get(requestbody, "content"), obj()))
+        if media !== nothing
+            bodyct = media[1]
+            # JSON bodies are typed by their schema; other media take any value
+            # their encoder accepts (bytes, a string, an IO, a Dict, a struct)
+            isjsonmedia(bodyct) && (bodytype = juliatype(_get(media[2], "schema"), typemap, usedates))
         end
     end
 
@@ -371,12 +388,16 @@ function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitempara
     secured && println(io, "    _authorize!(headers, query, cookies, ", repr(alternatives), ")")
     hasquery && println(io, "    isempty(query) || (url = string(url, '?', join(query, '&')))")
     hascookie && println(io, "    isempty(cookies) || push!(headers, \"Cookie\" => join(cookies, \"; \"))")
-    requestbody === nothing ||
+    # a multipart body gets its Content-Type (with the boundary) from HTTP.Form
+    multipart = startswith(lowercase(bodyct), "multipart/")
+    requestbody === nothing || multipart ||
         println(io, "    push!(headers, \"Content-Type\" => ", repr(bodyct), ")")
 
     reqkw = String["status_exception = false"]
     if requestbody !== nothing
-        bodyexpr = startswith(bodyct, "application/json") ? "JSON.json(body)" : "string(body)"
+        bodyexpr = isjsonmedia(bodyct) ? "JSON.json(body)" :
+            lowercase(bodyct) == "application/x-www-form-urlencoded" ? "_formbody(body)" :
+            multipart ? "_multipartbody(body)" : "_rawbody(body)"
         push!(reqkw, "body = $bodyexpr")
     end
     println(io, "    resp = HTTP.request(", repr(method), ", url, headers; ", join(reqkw, ", "), ")")
@@ -388,10 +409,10 @@ function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitempara
     if content === nothing || isempty(content)
         println(io, "    return String(resp.body)")
     else
-        ct, media = first(pairs(content))
+        ct, media = pickmedia(content)
         schema = _get(media, "schema")
         rt = juliatype(schema, typemap, usedates)
-        if startswith(String(ct), "application/json")
+        if isjsonmedia(ct)
             if rt in ("Any",)
                 println(io, "    return JSON.parse(String(resp.body))")
             else
@@ -503,6 +524,34 @@ function _pathvalue(name::String, x, style::String, explode::Bool)
     return _simple(x, explode, _enc)
 end
 
+# request bodies other than JSON: form fields (arrays repeat the field), multipart
+# parts (arrays repeat the part; nested objects are sent as JSON), raw bytes
+function _formbody(x)
+    x isa AbstractString && return String(x)
+    parts = String[]
+    for (k, v) in _fields(x)
+        foreach(e -> push!(parts, string(_enc(k), '=', _enc(e))), v isa AbstractVector ? v : (v,))
+    end
+    return join(parts, '&')
+end
+
+_part(v) = v isa AbstractString || v isa AbstractVector{UInt8} || v isa IO ? v :
+    _isobject(v) ? JSON.json(v) : string(v)
+function _multipartbody(x)
+    x isa HTTP.Form && return x
+    parts = Pair{String, Any}[]
+    for (k, v) in _fields(x)
+        if v isa AbstractVector && !(v isa AbstractVector{UInt8})
+            foreach(e -> push!(parts, k => _part(e)), v)
+        else
+            push!(parts, k => _part(v))
+        end
+    end
+    return HTTP.Form(parts)
+end
+
+_rawbody(x) = x isa AbstractVector{UInt8} || x isa IO ? x : string(x)
+
 _addheader!(headers::Vector{Pair{String, String}}, name::String, x, style::String, explode::Bool) =
     push!(headers, name => _simple(x, explode, _str))
 
@@ -533,6 +582,14 @@ document (anything [`OpenAPI.read`](@ref) accepts, or a document built by
   `name=value` cookie per cookie parameter, arrays comma-separated), with the
   specification's defaults. Local `\$ref`s to parameters,
   request bodies, responses, and path items are resolved;
+- request and response bodies in the first JSON media type the operation
+  lists (`application/json` or any `+json` type), else its first: a JSON body
+  is typed by its schema and sent with `JSON.json`; an
+  `application/x-www-form-urlencoded` body (a `Dict`, `NamedTuple`, generated
+  struct, or preformatted string) is sent as encoded fields; a `multipart/*`
+  body (the same, or an `HTTP.Form`) as one part per field; any other body
+  (bytes, an `IO`, or a value sent as `string(value)`) as is. JSON responses
+  are parsed, other responses returned as a `String`;
 - a struct per object schema in `components/schemas`, used to materialize typed
   responses via `JSON.parse(body, T)`. Nullable schemas (`nullable: true`, a
   `"null"` type, or `oneOf`/`anyOf` with `{"type": "null"}`) and optional
