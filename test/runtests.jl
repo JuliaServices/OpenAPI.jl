@@ -59,6 +59,25 @@ OpenAPI.register!(ROUTER; title="E2E API", version="0.0.1")
 
 getschema(reg, T) = OpenAPI.schemaof(reg, T)
 
+# A local server that records each request the generated clients send.
+const RECORDED = Ref{Any}(nothing)
+const REPLY = Ref{String}("{}")
+function recordrequest(req::HTTP.Request)
+    RECORDED[] = (method=String(req.method), target=String(req.target),
+                  headers=Dict(lowercase(String(k)) => String(v) for (k, v) in req.headers),
+                  body=String(copy(req.body)))
+    return HTTP.Response(200, ["Content-Type" => "application/json"], REPLY[])
+end
+
+# generate a client for `doc`, point it at `base`, and return its module
+function loadclient(doc, base; name="ParamClient")
+    host = Module(:ParamHost)
+    Base.include_string(host, OpenAPI.client(doc; name), "$name.jl")
+    C = Base.invokelatest(getfield, host, Symbol(name))
+    Base.invokelatest(() -> C.server!(base))
+    return C
+end
+
 @testset "OpenAPI" begin
 
 @testset "Julia types -> JSON Schema" begin
@@ -135,6 +154,12 @@ doc = OpenAPI.document(ops; title="Test API", version="1.2.3",
     @test p1["name"] == "id" && p1["in"] == "path" && p1["required"] === true
     @test p2["name"] == "owner" && p2["in"] == "query" && p2["required"] === true
     @test p3["name"] == "verbose" && p3["required"] === false
+    @test !haskey(p2, "explode")
+    # array query values are documented as comma-separated, the form Servo reads
+    arrdoc = OpenAPI.document([OpenAPI.Operation(; id="list", method=:GET, path="/list",
+        params=[OpenAPI.Param("ids", :query, Vector{Int}; required=false)])])
+    ids = only(arrdoc["paths"]["/list"]["get"]["parameters"])
+    @test ids["style"] == "form" && ids["explode"] === false
     @test get1["responses"]["200"]["content"]["application/json"]["schema"]["\$ref"] ==
         "#/components/schemas/TWidget"
     @test haskey(get1["responses"], "default")
@@ -252,6 +277,88 @@ end
     m = only(methods(C.getwidget))
     @test Base.kwarg_decl(m) isa Vector
     @test :owner in Base.kwarg_decl(m)
+end
+
+@testset "generated client parameters" begin
+    o = OpenAPI.obj
+    str = o("type" => "string")
+    int = o("type" => "integer")
+    arr(items) = o("type" => "array", "items" => items)
+    p(name, loc, schema; kw...) = (x = o("name" => name, "in" => loc, "schema" => schema,
+        "required" => loc == "path"); foreach(((k, v),) -> (x[String(k)] = v), kw); x)
+    ok = o("200" => o("description" => "ok", "content" => o("application/json" => o("schema" => o("type" => "object")))))
+    doc = o("openapi" => "3.1.0", "info" => o("title" => "params", "version" => "1"),
+        "paths" => o(
+            # template names with any characters but braces, sharing segments with literal text
+            "/users/{user-id}/files/{name}.{ext}" => o("get" => o("operationId" => "getfile",
+                "parameters" => Any[p("user-id", "path", str), p("name", "path", str), p("ext", "path", str)],
+                "responses" => ok)),
+            "/sets/{ids}/{coords}" => o("get" => o("operationId" => "getset",
+                "parameters" => Any[p("ids", "path", arr(int)), p("coords", "path", o("type" => "object"); style="matrix", explode=true)],
+                "responses" => ok)),
+            "/search" => o("get" => o("operationId" => "search",
+                "parameters" => Any[
+                    o("\$ref" => "#/components/parameters/limit"),
+                    p("ids", "query", arr(int)),                                   # form, exploded
+                    p("tags", "query", arr(str); explode=false),                   # form, comma-joined
+                    p("pipes", "query", arr(str); style="pipeDelimited", explode=false),
+                    p("filter", "query", o("type" => "object"); style="deepObject", explode=true),
+                    p("X-Request-Id", "header", str; required=true),
+                    p("X-Flags", "header", arr(str)),
+                    p("Accept", "header", str),                                   # ignored by the spec
+                    p("session", "cookie", str; required=true),
+                    p("prefs", "cookie", arr(str))],
+                "responses" => ok)),
+            "/linked" => o("\$ref" => "#/components/pathItems/Linked")),
+        "components" => o(
+            "schemas" => o("Thing" => o("type" => "object", "required" => ["id"], "properties" => o("id" => int))),
+            "parameters" => o("limit" => p("limit", "query", int; required=true)),
+            "requestBodies" => o("Thing" => o("required" => true,
+                "content" => o("application/json" => o("schema" => o("\$ref" => "#/components/schemas/Thing"))))),
+            "responses" => o("Thing" => o("description" => "a thing",
+                "content" => o("application/json" => o("schema" => o("\$ref" => "#/components/schemas/Thing"))))),
+            "pathItems" => o("Linked" => o("post" => o("operationId" => "postlinked",
+                "requestBody" => o("\$ref" => "#/components/requestBodies/Thing"),
+                "responses" => o("200" => o("\$ref" => "#/components/responses/Thing")))))))
+
+    server = HTTP.serve!(recordrequest, "127.0.0.1", 0; listenany=true)
+    try
+        C = loadclient(doc, "http://127.0.0.1:$(HTTP.port(server))")
+        # the client was defined after this testset began: call it in the latest world
+        Base.invokelatest() do
+            C.getfile("u 1", "a/b", "txt")
+            @test RECORDED[].target == "/users/u%201/files/a%2Fb.txt"
+
+            C.getset([1, 2], Dict("x" => 1))
+            @test RECORDED[].target == "/sets/1,2/;x=1"
+
+            C.search(; limit=5, ids=[1, 2], tags=["a,b", "c"], pipes=["p", "q"],
+                filter=Dict("k" => "v w"), X_Request_Id="r-1", X_Flags=["f1", "f2"],
+                session="s 1", prefs=["x", "y"])
+            r = RECORDED[]
+            @test r.target == "/search?limit=5&ids=1&ids=2&tags=a%2Cb,c&pipes=p%7Cq&filter%5Bk%5D=v%20w"
+            @test r.headers["x-request-id"] == "r-1"
+            @test r.headers["x-flags"] == "f1,f2"
+            @test r.headers["cookie"] == "session=s%201; prefs=x%2Cy"
+            # an `Accept` header parameter is ignored, as the specification requires
+            @test !(:Accept in Base.kwarg_decl(only(methods(C.search))))
+
+            # optional parameters left as `nothing` are omitted; required ones must be passed
+            C.search(; limit=1, X_Request_Id="r-2", session="s")
+            @test RECORDED[].target == "/search?limit=1"
+            @test_throws UndefKeywordError C.search(; X_Request_Id="r", session="s")
+
+            # path item, request body, and response references resolve to typed code
+            REPLY[] = """{"id": 7}"""
+            thing = C.postlinked(C.Thing(3))
+            @test thing isa C.Thing && thing.id == 7
+            @test RECORDED[].body == """{"id":3}"""
+            @test RECORDED[].headers["content-type"] == "application/json"
+        end
+    finally
+        REPLY[] = "{}"
+        close(server)
+    end
 end
 
 @testset "Servo integration end-to-end" begin

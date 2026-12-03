@@ -125,18 +125,83 @@ end
 
 # ── operations -> client functions ──────────────────────────────────────────
 
-function successresponse(op)
+"""
+    deref(doc, x)
+
+Follow local Reference Objects (`{"\$ref": "#/..."}`, a JSON pointer into `doc`)
+until reaching a value that is not a local reference. Throws `ArgumentError` for
+a pointer that does not resolve or for a reference cycle.
+"""
+function deref(doc, x)
+    hops = 0
+    while x isa AbstractDict && haskey(x, "\$ref")
+        ref = x["\$ref"]
+        (ref isa AbstractString && startswith(ref, "#/")) || return x
+        (hops += 1) > 64 && throw(ArgumentError("`\$ref` cycle through `$ref`"))
+        target = doc
+        for token in split(ref[3:end], '/')
+            key = replace(percentdecode(token), "~1" => "/", "~0" => "~")
+            target = target isa AbstractVector ?
+                get(target, something(tryparse(Int, key), 0) + 1, nothing) : _get(target, key)
+            target === nothing && throw(ArgumentError("`\$ref` does not resolve: `$ref`"))
+        end
+        x = target
+    end
+    return x
+end
+
+function percentdecode(s::AbstractString)
+    occursin('%', s) || return String(s)
+    out = UInt8[]
+    bytes = codeunits(s)
+    i = 1
+    while i <= length(bytes)
+        b = bytes[i]
+        if b == UInt8('%') && i + 2 <= length(bytes)
+            v = tryparse(UInt8, String(bytes[i+1:i+2]); base=16)
+            if v !== nothing
+                push!(out, v)
+                i += 3
+                continue
+            end
+        end
+        push!(out, b)
+        i += 1
+    end
+    return String(out)
+end
+
+# Path template expressions (`{name}`) in order of first appearance. A name may
+# hold any characters but braces, and an expression may share its segment with
+# literal text (`/files/{name}.{ext}`).
+templatenames(path::AbstractString) =
+    unique!([String(m.captures[1]) for m in eachmatch(r"\{([^{}]+)\}", path)])
+
+# Header parameters with these names are ignored, as the specification requires:
+# the request's own content negotiation and authorization supply them.
+const IGNORED_HEADER_PARAMS = ("accept", "content-type", "authorization")
+
+# A parameter's serialization style and explode flag, with the specification's
+# defaults: `form` (exploded) for query and cookie, `simple` for path and header.
+function paramstyle(p)
+    loc = _get(p, "in")
+    style = String(something(_get(p, "style"), loc in ("query", "cookie") ? "form" : "simple"))
+    explode = _get(p, "explode")
+    return style, explode isa Bool ? explode : style == "form"
+end
+
+function successresponse(doc, op)
     responses = something(_get(op, "responses"), obj())
     for (status, resp) in pairs(responses)
         s = String(status)
         (s == "204") && continue
         (startswith(s, "2") && length(s) == 3) || continue
-        return resp
+        return deref(doc, resp)
     end
     return nothing
 end
 
-function genop(io::IO, pathstr::String, methodkey::String, op, pathitemparams,
+function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitemparams,
                typemap::Dict{String, String}, usedates::Ref{Bool}, anysecured::Bool)
     method = uppercase(methodkey)
     id = something(_get(op, "operationId"), string(methodkey, "_", pathstr))
@@ -145,18 +210,21 @@ function genop(io::IO, pathstr::String, methodkey::String, op, pathitemparams,
     # parameters: operation-level after path-item-level, keyed by (name, in)
     params = Any[]
     for p in [collect(something(pathitemparams, [])); collect(something(_get(op, "parameters"), []))]
+        p = deref(doc, p)
+        p isa AbstractDict || continue
         i = findfirst(q -> _get(q, "name") == _get(p, "name") && _get(q, "in") == _get(p, "in"), params)
         i === nothing ? push!(params, p) : (params[i] = p)
     end
-    placeholders = pathplaceholders(pathstr)
+    placeholders = templatenames(pathstr)
     function paramfor(name)
         i = findfirst(p -> _get(p, "in") == "path" && String(_get(p, "name", "")) == name, params)
         return i === nothing ? nothing : params[i]
     end
-    queryparams = [p for p in params if _get(p, "in") == "query"]
+    kwparams = [p for p in params if _get(p, "in") in ("query", "cookie") ||
+                (_get(p, "in") == "header" && !(lowercase(String(_get(p, "name", ""))) in IGNORED_HEADER_PARAMS))]
 
     # argument names (sanitized, deduped, avoiding our own locals)
-    used = Set(["server", "body", "query", "headers", "resp", "url"])
+    used = Set(["server", "body", "query", "headers", "cookies", "resp", "url"])
     argname(n) = begin
         a = sanitizeident(n)
         while a in used
@@ -165,11 +233,13 @@ function genop(io::IO, pathstr::String, methodkey::String, op, pathitemparams,
         push!(used, a)
         a
     end
-    pathargs = [(ph, argname(ph),
-                 juliatype(_get(something(paramfor(ph), obj()), "schema"), typemap, usedates))
-                for ph in placeholders]
+    pathargs = map(placeholders) do ph
+        p = something(paramfor(ph), obj("in" => "path"))
+        (ph, argname(ph), juliatype(_get(p, "schema"), typemap, usedates), paramstyle(p)...)
+    end
 
     requestbody = _get(op, "requestBody")
+    requestbody === nothing || (requestbody = deref(doc, requestbody))
     bodytype = "Any"
     bodyct = "application/json"
     if requestbody !== nothing
@@ -190,19 +260,18 @@ function genop(io::IO, pathstr::String, methodkey::String, op, pathitemparams,
     end
     requestbody === nothing || push!(sig, bodytype == "Any" ? "body" : "body::$bodytype")
     kwsig = String[]
-    queryargs = Tuple{String, String, Bool}[]  # (wire name, arg name, required)
-    for p in queryparams
+    kwargs = Tuple{String, String, String, String, Bool}[]  # (wire name, arg name, in, style, explode)
+    for p in kwparams
         wire = String(_get(p, "name", ""))
         a = argname(wire)
         t = juliatype(_get(p, "schema"), typemap, usedates)
-        required = _get(p, "required", false) == true
-        if required
+        if _get(p, "required", false) == true
             push!(kwsig, t == "Any" ? a : "$a::$t")
         else
             topt = startswith(t, "Union{Nothing") || t == "Any" ? t : "Union{Nothing, $t}"
             push!(kwsig, "$a::$topt = nothing")
         end
-        push!(queryargs, (wire, a, required))
+        push!(kwargs, (wire, a, String(_get(p, "in")), paramstyle(p)...))
     end
     push!(kwsig, "server::AbstractString = SERVER[]")
 
@@ -215,35 +284,38 @@ function genop(io::IO, pathstr::String, methodkey::String, op, pathitemparams,
     println(io, "\"\"\"")
     println(io, "function ", fname, "(", join(sig, ", "), "; ", join(kwsig, ", "), ")")
 
-    # url
+    # url: literal template text with each expression replaced by its serialized argument
     urlparts = String[]
-    rest = pathstr
-    for (ph, a, _) in pathargs
-        pre, rest = split(rest, "{$ph}"; limit=2)
-        isempty(pre) || push!(urlparts, repr(String(pre)))
-        push!(urlparts, "HTTP.escapeuri(_str($a))")
+    pos = 1
+    for m in eachmatch(r"\{([^{}]+)\}", pathstr)
+        pre = pathstr[pos:prevind(pathstr, m.offset)]
+        isempty(pre) || push!(urlparts, repr(pre))
+        _, a, _, style, explode = pathargs[findfirst(x -> x[1] == m.captures[1], pathargs)]
+        push!(urlparts, "_pathvalue($(repr(String(m.captures[1]))), $a, $(repr(style)), $explode)")
+        pos = m.offset + ncodeunits(m.match)
     end
-    isempty(rest) || push!(urlparts, repr(String(rest)))
+    rest = pathstr[pos:end]
+    isempty(rest) || push!(urlparts, repr(rest))
     println(io, "    url = string(server, ", join(urlparts, ", "), ")")
 
-    if !isempty(queryargs)
-        println(io, "    query = Pair{String, String}[]")
-        for (wire, a, required) in queryargs
-            if required
-                println(io, "    push!(query, ", repr(wire), " => _str(", a, "))")
-            else
-                println(io, "    ", a, " === nothing || push!(query, ", repr(wire), " => _str(", a, "))")
-            end
-        end
-    end
+    # parameters with a value of `nothing` are omitted
+    hasquery = any(k -> k[3] == "query", kwargs)
+    hascookie = any(k -> k[3] == "cookie", kwargs)
+    hasquery && println(io, "    query = String[]")
     println(io, "    headers = Pair{String, String}[]")
+    hascookie && println(io, "    cookies = String[]")
+    for (wire, a, loc, style, explode) in kwargs
+        target = loc == "query" ? "_addquery!(query, " : loc == "cookie" ? "_addcookie!(cookies, " : "_addheader!(headers, "
+        println(io, "    ", a, " === nothing || ", target, repr(wire), ", ", a, ", ", repr(style), ", ", explode, ")")
+    end
+    hasquery && println(io, "    isempty(query) || (url = string(url, '?', join(query, '&')))")
+    hascookie && println(io, "    isempty(cookies) || push!(headers, \"Cookie\" => join(cookies, \"; \"))")
     requestbody === nothing ||
         println(io, "    push!(headers, \"Content-Type\" => ", repr(bodyct), ")")
     secured &&
         println(io, "    TOKEN[] === nothing || push!(headers, \"Authorization\" => \"Bearer \" * something(TOKEN[]))")
 
     reqkw = String["status_exception = false"]
-    isempty(queryargs) || pushfirst!(reqkw, "query = query")
     if requestbody !== nothing
         bodyexpr = startswith(bodyct, "application/json") ? "JSON.json(body)" : "string(body)"
         push!(reqkw, "body = $bodyexpr")
@@ -252,9 +324,9 @@ function genop(io::IO, pathstr::String, methodkey::String, op, pathitemparams,
     println(io, "    resp.status >= 300 && throw(ApiError(resp.status, String(resp.body)))")
     println(io, "    resp.status == 204 && return nothing")
 
-    success = successresponse(op)
+    success = successresponse(doc, op)
     content = success === nothing ? nothing : _get(success, "content")
-    if content === nothing
+    if content === nothing || isempty(content)
         println(io, "    return String(resp.body)")
     else
         ct, media = first(pairs(content))
@@ -274,6 +346,69 @@ function genop(io::IO, pathstr::String, methodkey::String, op, pathitemparams,
     return
 end
 
+# Runtime helpers emitted into every client: OpenAPI parameter serialization.
+# Values are percent-encoded; the delimiters a style adds between them are not.
+const PARAM_HELPERS = raw"""
+_str(x) = string(x)
+_enc(x) = HTTP.escapeuri(_str(x))
+# objects: dictionaries, named tuples, and this module's generated structs
+_isobject(x) = x isa AbstractDict || x isa NamedTuple || parentmodule(typeof(x)) === @__MODULE__
+_fields(x::AbstractDict) = [string(k) => v for (k, v) in x if v !== nothing]
+_fields(x::NamedTuple) = [string(k) => v for (k, v) in pairs(x) if v !== nothing]
+_fields(x) = [string(f) => getfield(x, f) for f in fieldnames(typeof(x)) if getfield(x, f) !== nothing]
+
+function _addquery!(query::Vector{String}, name::String, x, style::String, explode::Bool)
+    if x isa AbstractVector
+        if style == "form" && explode
+            foreach(v -> push!(query, string(_enc(name), '=', _enc(v))), x)
+        else
+            delim = style == "spaceDelimited" ? "%20" : style == "pipeDelimited" ? "%7C" : ","
+            push!(query, string(_enc(name), '=', join(map(_enc, x), delim)))
+        end
+    elseif _isobject(x)
+        kv = _fields(x)
+        if style == "deepObject"
+            foreach(((k, v),) -> push!(query, string(_enc(name * "[" * k * "]"), '=', _enc(v))), kv)
+        elseif explode
+            foreach(((k, v),) -> push!(query, string(_enc(k), '=', _enc(v))), kv)
+        else
+            push!(query, string(_enc(name), '=', join((string(_enc(k), ',', _enc(v)) for (k, v) in kv), ',')))
+        end
+    else
+        push!(query, string(_enc(name), '=', _enc(x)))
+    end
+    return query
+end
+
+# style "simple": comma-separated; exploded objects as key=value
+function _simple(x, explode::Bool, enc)
+    x isa AbstractVector && return join(map(enc, x), ',')
+    _isobject(x) || return enc(x)
+    sep = explode ? '=' : ','
+    return join((string(enc(k), sep, enc(v)) for (k, v) in _fields(x)), ',')
+end
+
+function _pathvalue(name::String, x, style::String, explode::Bool)
+    if style == "label"
+        return string('.', explode && x isa AbstractVector ? join(map(_enc, x), '.') : _simple(x, explode, _enc))
+    elseif style == "matrix"
+        x isa AbstractVector && explode && return join((string(';', _enc(name), '=', _enc(v)) for v in x))
+        _isobject(x) && explode && return join((string(';', _enc(k), '=', _enc(v)) for (k, v) in _fields(x)))
+        return string(';', _enc(name), '=', _simple(x, false, _enc))
+    end
+    return _simple(x, explode, _enc)
+end
+
+_addheader!(headers::Vector{Pair{String, String}}, name::String, x, style::String, explode::Bool) =
+    push!(headers, name => _simple(x, explode, _str))
+
+# one cookie per parameter, arrays comma-separated: repeating a cookie name is
+# ambiguous to servers (and HTTP.jl keeps only the first of a repeated name). A
+# cookie value may not hold a literal comma, so the whole value is percent-encoded.
+_addcookie!(cookies::Vector{String}, name::String, x, style::String, explode::Bool) =
+    push!(cookies, string(name, '=', _enc(_simple(x, false, _str))))
+"""
+
 # ── entry point ─────────────────────────────────────────────────────────────
 
 """
@@ -286,8 +421,14 @@ document (anything [`OpenAPI.read`](@ref) accepts, or a document built by
 
 - one function per operation, named after its `operationId`: path parameters as
   typed positional arguments, the request body (if any) as the final positional
-  argument, query parameters as keyword arguments (required ones have no
-  default; optional ones default to `nothing` and are omitted from the request);
+  argument, query, header, and cookie parameters as keyword arguments (required
+  ones have no default; optional ones default to `nothing`; a `nothing` value is
+  omitted from the request). Each parameter is serialized by its `style` and
+  `explode` (`form`, `spaceDelimited`, `pipeDelimited`, and `deepObject` for
+  query; `simple`, `label`, and `matrix` for path; `simple` for header; one
+  `name=value` cookie per cookie parameter, arrays comma-separated), with the
+  specification's defaults. Local `\$ref`s to parameters,
+  request bodies, responses, and path items are resolved;
 - a struct per object schema in `components/schemas`, used to materialize typed
   responses via `JSON.parse(body, T)`;
 - `server!(url)` to set the default base URL (initialized from the document's
@@ -316,9 +457,10 @@ function client(doc; name::AbstractString="ApiClient", path::Union{Nothing, Abst
     methodnames = Set(lowercase(string(m)) for m in METHODS)
     for (pathstr, item) in pairs(paths)
         isextension(pathstr) && continue
+        item = deref(doc, item)
         for (key, op) in pairs(item)
             String(key) in methodnames || continue
-            genop(body, String(pathstr), String(key), op, _get(item, "parameters"),
+            genop(body, doc, String(pathstr), String(key), op, _get(item, "parameters"),
                   typemap, usedates, anysecured)
         end
     end
@@ -346,8 +488,7 @@ function client(doc; name::AbstractString="ApiClient", path::Union{Nothing, Abst
     println(io, "    body::String")
     println(io, "end")
     println(io, "Base.showerror(io::IO, e::ApiError) = print(io, \"ApiError(\", e.status, \"): \", e.body)\n")
-    println(io, "_str(x::AbstractVector) = join(map(string, x), \",\")")
-    println(io, "_str(x) = string(x)\n")
+    println(io, PARAM_HELPERS)
     write(io, take!(body))
     println(io, "end # module ", modname)
 
