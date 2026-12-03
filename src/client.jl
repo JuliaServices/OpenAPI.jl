@@ -21,14 +21,16 @@ _get(x, key, default=nothing) = x isa AbstractDict || x isa JSON.Object ? get(x,
 # generated code uses is listed.)
 const RESERVED_NAMES = Set([
     # defined by the generated module
-    "SERVER", "server!", "TOKEN", "authorization!", "ApiError", "_str", "_enc", "_isobject",
-    "_fields", "_addquery!", "_simple", "_pathvalue", "_addheader!", "_addcookie!",
+    "SERVER", "server!", "TOKEN", "TOKENS", "SCHEMES", "authorization!", "_authorize!", "ApiError",
+    "_str", "_enc", "_isobject", "_fields", "_addquery!", "_simple", "_pathvalue", "_addheader!",
+    "_addcookie!",
     # modules and Base/Core names the generated code uses
     "HTTP", "JSON", "Dates", "Base", "Core", "Any", "AbstractDict", "AbstractString",
-    "AbstractVector", "Bool", "Exception", "Float64", "IO", "Int", "Int32", "Int64", "NamedTuple",
-    "Nothing", "Pair", "Ref", "String", "Union", "Vector", "fieldnames", "foreach", "getfield",
-    "isa", "isempty", "join", "map", "nothing", "pairs", "parentmodule", "print", "push!", "rstrip",
-    "something", "string", "throw", "typeof",
+    "AbstractVector", "Bool", "Dict", "Exception", "Float64", "IO", "Int", "Int32", "Int64",
+    "NamedTuple", "Nothing", "Pair", "Ref", "String", "Tuple", "Union", "Vector", "any", "delete!",
+    "fieldnames", "foreach", "get", "getfield", "isa", "isempty", "join", "lowercase", "map",
+    "nothing", "pairs", "parentmodule", "print", "push!", "rstrip", "something", "string", "throw",
+    "typeof", "uppercasefirst", "zip",
     # locals of every generated function that are also Base names
     "url",
 ])
@@ -249,7 +251,7 @@ function successresponse(doc, op)
 end
 
 function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitemparams,
-               typemap::Dict{String, String}, usedates::Ref{Bool}, anysecured::Bool,
+               typemap::Dict{String, String}, usedates::Ref{Bool}, schemes,
                names::Set{String})
     method = uppercase(methodkey)
     id = something(_get(op, "operationId"), string(methodkey, "_", pathstr))
@@ -300,7 +302,16 @@ function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitempara
         end
     end
 
-    secured = anysecured && _get(op, "security") !== nothing
+    # security requirement alternatives: the operation's own `security` (an
+    # empty list means none) or else the document's. Each alternative lists the
+    # schemes that must all be satisfied together; alternatives naming a scheme
+    # a request cannot satisfy with a credential (e.g. mutualTLS) are skipped.
+    requirement = something(_get(op, "security"), _get(doc, "security"), [])
+    alternatives = [String[String(k) for k in keys(alt)] for alt in requirement
+                    if alt isa AbstractDict && all(k -> haskey(schemes, String(k)), keys(alt))]
+    # an empty alternative (anonymous access) is the fallback, not the first choice
+    sort!(alternatives; by=isempty)
+    secured = !isempty(alternatives)
 
     # signature
     sig = String[]
@@ -348,8 +359,8 @@ function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitempara
     println(io, "    url = string(server, ", join(urlparts, ", "), ")")
 
     # parameters with a value of `nothing` are omitted
-    hasquery = any(k -> k[3] == "query", kwargs)
-    hascookie = any(k -> k[3] == "cookie", kwargs)
+    hasquery = secured || any(k -> k[3] == "query", kwargs)
+    hascookie = secured || any(k -> k[3] == "cookie", kwargs)
     hasquery && println(io, "    query = String[]")
     println(io, "    headers = Pair{String, String}[]")
     hascookie && println(io, "    cookies = String[]")
@@ -357,12 +368,11 @@ function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitempara
         target = loc == "query" ? "_addquery!(query, " : loc == "cookie" ? "_addcookie!(cookies, " : "_addheader!(headers, "
         println(io, "    ", a, " === nothing || ", target, repr(wire), ", ", a, ", ", repr(style), ", ", explode, ")")
     end
+    secured && println(io, "    _authorize!(headers, query, cookies, ", repr(alternatives), ")")
     hasquery && println(io, "    isempty(query) || (url = string(url, '?', join(query, '&')))")
     hascookie && println(io, "    isempty(cookies) || push!(headers, \"Cookie\" => join(cookies, \"; \"))")
     requestbody === nothing ||
         println(io, "    push!(headers, \"Content-Type\" => ", repr(bodyct), ")")
-    secured &&
-        println(io, "    TOKEN[] === nothing || push!(headers, \"Authorization\" => \"Bearer \" * something(TOKEN[]))")
 
     reqkw = String["status_exception = false"]
     if requestbody !== nothing
@@ -394,6 +404,51 @@ function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitempara
     println(io, "end\n")
     return
 end
+
+# Runtime helpers emitted into clients whose document declares security schemes.
+const AUTH_HELPERS = raw"""
+const TOKEN = Ref{Union{Nothing, String}}(nothing)
+const TOKENS = Dict{String, String}()
+
+\"\"\"
+    authorization!(token)
+    authorization!(scheme, token)
+
+Set the credential sent with operations that require a security scheme:
+`authorization!(token)` for every scheme, `authorization!(scheme, token)` for
+the scheme named `scheme` in the document (taking precedence); `nothing`
+clears it. The credential goes where the scheme says: `Authorization: Bearer
+<token>` for HTTP bearer, OAuth 2, and OpenID Connect; `Authorization: <Scheme>
+<token>` for other HTTP schemes (for `basic`, `token` is the Base64 of
+`user:password`); the named header, query parameter, or cookie for an API key.
+\"\"\"
+authorization!(token::Union{Nothing, AbstractString}) = (TOKEN[] = token === nothing ? nothing : String(token); nothing)
+authorization!(scheme::AbstractString, token::Union{Nothing, AbstractString}) =
+    (token === nothing ? delete!(TOKENS, scheme) : (TOKENS[String(scheme)] = String(token)); nothing)
+
+# Apply the first alternative whose schemes all have a credential; an empty
+# alternative means the operation may also be called anonymously.
+function _authorize!(headers, query, cookies, alternatives)
+    for schemenames in alternatives
+        creds = [get(TOKENS, n, TOKEN[]) for n in schemenames]
+        any(c -> c === nothing, creds) && continue
+        for (n, cred) in zip(schemenames, creds)
+            type, loc, pname = SCHEMES[n]
+            if type == "apiKey"
+                loc == "query" ? push!(query, string(_enc(pname), '=', _enc(cred))) :
+                loc == "cookie" ? push!(cookies, string(pname, '=', _enc(cred))) :
+                push!(headers, pname => cred)
+            elseif lowercase(pname) == "bearer"
+                push!(headers, "Authorization" => "Bearer " * cred)
+            else
+                push!(headers, "Authorization" => string(uppercasefirst(lowercase(pname)), ' ', cred))
+            end
+        end
+        return
+    end
+    return
+end
+"""
 
 # Runtime helpers emitted into every client: OpenAPI parameter serialization.
 # Values are percent-encoded; the delimiters a style adds between them are not.
@@ -490,8 +545,12 @@ document (anything [`OpenAPI.read`](@ref) accepts, or a document built by
 - `server!(url)` to set the default base URL (initialized from the document's
   first server, else `"http://127.0.0.1:8080"`); every function also accepts a
   `server` keyword;
-- `authorization!(token)` (when the API declares security) to send
-  `Authorization: Bearer <token>`;
+- `authorization!(token)` and `authorization!(scheme, token)` (when the API
+  declares security schemes) to set the credential sent with operations that
+  require one: by each operation's `security` (or else the document's), as
+  `Authorization: Bearer` for HTTP bearer/OAuth 2/OpenID Connect, as
+  `Authorization: <Scheme>` for other HTTP schemes, or as the named header,
+  query parameter, or cookie for an API key;
 - `ApiError(status, body)`, thrown for any ≥300 response.
 
 Pass `path` to also write the module to a file.
@@ -508,7 +567,21 @@ function client(doc; name::AbstractString="ApiClient", path::Union{Nothing, Abst
     info = doc["info"]
 
     components = something(_get(doc, "components"), obj())
-    anysecured = _get(components, "securitySchemes") !== nothing
+    # name => (type, location, parameter name or HTTP scheme), for the schemes
+    # a request can satisfy by sending one credential
+    schemes = Dict{String, Tuple{String, String, String}}()
+    for (n, scheme) in pairs(something(_get(components, "securitySchemes"), obj()))
+        scheme = deref(doc, scheme)
+        t = String(something(_get(scheme, "type"), ""))
+        if t == "apiKey"
+            schemes[String(n)] = (t, String(something(_get(scheme, "in"), "header")), String(something(_get(scheme, "name"), "")))
+        elseif t == "http"
+            schemes[String(n)] = (t, "header", String(something(_get(scheme, "scheme"), "bearer")))
+        elseif t in ("oauth2", "openIdConnect")
+            schemes[String(n)] = (t, "header", "bearer")
+        end
+    end
+    anysecured = !isempty(schemes)
     genstructs(body, components, typemap, usedates, names)
     paths = something(_get(doc, "paths"), obj())
     methodnames = Set(lowercase(string(m)) for m in METHODS)
@@ -518,7 +591,7 @@ function client(doc; name::AbstractString="ApiClient", path::Union{Nothing, Abst
         for (key, op) in pairs(item)
             String(key) in methodnames || continue
             genop(body, doc, String(pathstr), String(key), op, _get(item, "parameters"),
-                  typemap, usedates, anysecured, names)
+                  typemap, usedates, schemes, names)
         end
     end
 
@@ -536,9 +609,8 @@ function client(doc; name::AbstractString="ApiClient", path::Union{Nothing, Abst
     println(io, "const SERVER = Ref{String}(", repr(defaultserver), ")")
     println(io, "server!(url::AbstractString) = (SERVER[] = String(rstrip(url, '/')); nothing)\n")
     if anysecured
-        println(io, "const TOKEN = Ref{Union{Nothing, String}}(nothing)")
-        println(io, "\"set the bearer token sent as `Authorization: Bearer <token>`\"")
-        println(io, "authorization!(token::Union{Nothing, AbstractString}) = (TOKEN[] = token === nothing ? nothing : String(token); nothing)\n")
+        println(io, "const SCHEMES = ", repr(schemes))
+        println(io, AUTH_HELPERS)
     end
     println(io, "struct ApiError <: Exception")
     println(io, "    status::Int")
