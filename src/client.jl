@@ -315,6 +315,7 @@ function client(doc; name::AbstractString="ApiClient", path::Union{Nothing, Abst
     paths = something(_get(doc, "paths"), obj())
     methodnames = Set(lowercase(string(m)) for m in METHODS)
     for (pathstr, item) in pairs(paths)
+        isextension(pathstr) && continue
         for (key, op) in pairs(item)
             String(key) in methodnames || continue
             genop(body, String(pathstr), String(key), op, _get(item, "parameters"),
