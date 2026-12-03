@@ -14,20 +14,63 @@ end
 
 _get(x, key, default=nothing) = x isa AbstractDict || x isa JSON.Object ? get(x, key, default) : default
 
+# Globals the generated module defines or that its code refers to. Struct,
+# function, and argument names derived from the document avoid these, so a
+# schema named `String` or a parameter named `HTTP` cannot shadow what the
+# generated code itself calls. (A test checks that every Base/Core name the
+# generated code uses is listed.)
+const RESERVED_NAMES = Set([
+    # defined by the generated module
+    "SERVER", "server!", "TOKEN", "authorization!", "ApiError", "_str", "_enc", "_isobject",
+    "_fields", "_addquery!", "_simple", "_pathvalue", "_addheader!", "_addcookie!",
+    # modules and Base/Core names the generated code uses
+    "HTTP", "JSON", "Dates", "Base", "Core", "Any", "AbstractDict", "AbstractString",
+    "AbstractVector", "Bool", "Exception", "Float64", "IO", "Int", "Int32", "Int64", "NamedTuple",
+    "Nothing", "Pair", "Ref", "String", "Union", "Vector", "fieldnames", "foreach", "getfield",
+    "isa", "isempty", "join", "map", "nothing", "pairs", "parentmodule", "print", "push!", "rstrip",
+    "something", "string", "throw", "typeof",
+    # locals of every generated function that are also Base names
+    "url",
+])
+
+# A sanitized identifier for `s` not yet in `names`, then recorded there:
+# `Foo-Bar` and `Foo_Bar` become `Foo_Bar` and `Foo_Bar_2`.
+function claimname!(names::Set{String}, s::AbstractString)
+    base = sanitizeident(s)
+    name = base
+    i = 2
+    while name in names
+        name = string(base, "_", i)
+        i += 1
+    end
+    push!(names, name)
+    return name
+end
+
 # ── JSON Schema -> Julia type (as source text) ──────────────────────────────
 
+# `Union{Nothing, T}` for `T` (unchanged when `T` already admits `nothing`)
+nullable(t::String) = startswith(t, "Union{Nothing") || t == "Any" ? t : "Union{Nothing, $t}"
+
 function juliatype(schema, typemap::Dict{String, String}, usedates::Ref{Bool})
+    t = basetype(schema, typemap, usedates)
+    # OpenAPI 3.0 marks nullable schemas with `nullable: true`
+    return _get(schema, "nullable") == true ? nullable(t) : t
+end
+
+function basetype(schema, typemap::Dict{String, String}, usedates::Ref{Bool})
     (schema === nothing || schema === true) && return "Any"
     ref = _get(schema, "\$ref")
     if ref !== nothing
         return get(typemap, String(ref), "Any")
     end
-    oneof = _get(schema, "oneOf")
-    if oneof !== nothing
-        nonnull = [s for s in oneof if _get(s, "type") != "null"]
-        if length(nonnull) == 1 && length(oneof) == 2
-            inner = juliatype(nonnull[1], typemap, usedates)
-            return startswith(inner, "Union{Nothing") ? inner : "Union{Nothing, $inner}"
+    # `oneOf`/`anyOf` of one schema and `{"type": "null"}` is that schema, nullable
+    for key in ("oneOf", "anyOf")
+        alternatives = _get(schema, key)
+        alternatives === nothing && continue
+        nonnull = [s for s in alternatives if _get(s, "type") != "null"]
+        if length(nonnull) == 1 && length(alternatives) == 2
+            return nullable(juliatype(nonnull[1], typemap, usedates))
         end
         return "Any"
     end
@@ -85,7 +128,8 @@ function _collectrefs!(refs, schema)
     return
 end
 
-function genstructs(io::IO, components, typemap::Dict{String, String}, usedates::Ref{Bool})
+function genstructs(io::IO, components, typemap::Dict{String, String}, usedates::Ref{Bool},
+                    names::Set{String})
     schemas = _get(components, "schemas")
     schemas === nothing && return
     done = Set{String}()
@@ -94,15 +138,18 @@ function genstructs(io::IO, components, typemap::Dict{String, String}, usedates:
         name in done && return
         schema = _get(schemas, name)
         (schema === nothing || !structeligible(schema)) && (push!(done, name); return)
-        name in inprogress && return  # mutual cycle: later refs fall back to Any
+        name in inprogress && return
         push!(inprogress, name)
-        structname = sanitizeident(name)
-        # self-references resolve to the struct's own name (legal in Julia)
-        typemap["#/components/schemas/$name"] = structname
+        # Julia has no forward declarations: emit the structs this one refers to first
         for r in schemarefs(schema)
             rn = last(split(r, '/'))
             rn != name && emit(String(rn))
         end
+        structname = claimname!(names, name)
+        # Mapped only now, so the struct's own fields may refer to it (legal in
+        # Julia) but a struct earlier in a reference cycle, still being emitted,
+        # sees no mapping and types its field referring to this one as Any.
+        typemap["#/components/schemas/$name"] = structname
         props = _get(schema, "properties")
         required = Set(String.(something(_get(schema, "required"), String[])))
         println(io, "struct ", structname)
@@ -202,10 +249,11 @@ function successresponse(doc, op)
 end
 
 function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitemparams,
-               typemap::Dict{String, String}, usedates::Ref{Bool}, anysecured::Bool)
+               typemap::Dict{String, String}, usedates::Ref{Bool}, anysecured::Bool,
+               names::Set{String})
     method = uppercase(methodkey)
     id = something(_get(op, "operationId"), string(methodkey, "_", pathstr))
-    fname = sanitizeident(String(id))
+    fname = claimname!(names, String(id))
 
     # parameters: operation-level after path-item-level, keyed by (name, in)
     params = Any[]
@@ -223,8 +271,9 @@ function genop(io::IO, doc, pathstr::String, methodkey::String, op, pathitempara
     kwparams = [p for p in params if _get(p, "in") in ("query", "cookie") ||
                 (_get(p, "in") == "header" && !(lowercase(String(_get(p, "name", ""))) in IGNORED_HEADER_PARAMS))]
 
-    # argument names (sanitized, deduped, avoiding our own locals)
-    used = Set(["server", "body", "query", "headers", "cookies", "resp", "url"])
+    # argument names: sanitized, deduped, and distinct from our own locals and
+    # from every global name, so an argument cannot shadow a name the body uses
+    used = union(names, ["server", "body", "query", "headers", "cookies", "resp", "url"])
     argname(n) = begin
         a = sanitizeident(n)
         while a in used
@@ -430,7 +479,14 @@ document (anything [`OpenAPI.read`](@ref) accepts, or a document built by
   specification's defaults. Local `\$ref`s to parameters,
   request bodies, responses, and path items are resolved;
 - a struct per object schema in `components/schemas`, used to materialize typed
-  responses via `JSON.parse(body, T)`;
+  responses via `JSON.parse(body, T)`. Nullable schemas (`nullable: true`, a
+  `"null"` type, or `oneOf`/`anyOf` with `{"type": "null"}`) and optional
+  properties become `Union{Nothing, T}`; in a reference cycle between structs,
+  the field that closes the cycle is typed `Any`;
+- struct, function, and argument names derived from schema names,
+  `operationId`s, and parameter names; a name that would collide with another
+  or with a name the module itself uses (such as `String`, `HTTP`, or
+  `ApiError`) gets a `_2`, `_3`, … suffix (arguments get a trailing `_`);
 - `server!(url)` to set the default base URL (initialized from the document's
   first server, else `"http://127.0.0.1:8080"`); every function also accepts a
   `server` keyword;
@@ -444,6 +500,7 @@ function client(doc; name::AbstractString="ApiClient", path::Union{Nothing, Abst
     doc isa AbstractString && (doc = read(doc))
     validate(doc)
     modname = sanitizeident(name)
+    names = push!(Set(RESERVED_NAMES), modname)  # global names taken so far
     io = IOBuffer()
     body = IOBuffer()
     typemap = Dict{String, String}()
@@ -452,7 +509,7 @@ function client(doc; name::AbstractString="ApiClient", path::Union{Nothing, Abst
 
     components = something(_get(doc, "components"), obj())
     anysecured = _get(components, "securitySchemes") !== nothing
-    genstructs(body, components, typemap, usedates)
+    genstructs(body, components, typemap, usedates, names)
     paths = something(_get(doc, "paths"), obj())
     methodnames = Set(lowercase(string(m)) for m in METHODS)
     for (pathstr, item) in pairs(paths)
@@ -461,7 +518,7 @@ function client(doc; name::AbstractString="ApiClient", path::Union{Nothing, Abst
         for (key, op) in pairs(item)
             String(key) in methodnames || continue
             genop(body, doc, String(pathstr), String(key), op, _get(item, "parameters"),
-                  typemap, usedates, anysecured)
+                  typemap, usedates, anysecured, names)
         end
     end
 

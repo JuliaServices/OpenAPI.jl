@@ -361,6 +361,83 @@ end
     end
 end
 
+@testset "generated clients compile for any names and shapes" begin
+    o = OpenAPI.obj
+    obj(props; required=String[]) = o("type" => "object", "properties" => props, "required" => required)
+    ref(n) = o("\$ref" => "#/components/schemas/$n")
+    okref(n) = o("200" => o("description" => "ok", "content" => o("application/json" => o("schema" => ref(n)))))
+    reserved = sort!(collect(OpenAPI.RESERVED_NAMES))
+    paths = o(
+        # mutually recursive structs
+        "/a" => o("get" => o("operationId" => "geta", "responses" => okref("A"))),
+        # 3.0 `nullable` and 3.1 `anyOf` with null
+        "/n" => o("get" => o("operationId" => "getn", "responses" => okref("N"))),
+        # operationIds that sanitize to the same name
+        "/x1" => o("get" => o("operationId" => "get-x", "responses" => o("200" => o("description" => "ok")))),
+        "/x2" => o("get" => o("operationId" => "get_x", "responses" => o("200" => o("description" => "ok")))))
+    # every reserved name as a schema, an operationId, and a query parameter
+    schemas = o("A" => obj(o("b" => ref("B"))), "B" => obj(o("a" => ref("A"))),
+        "N" => obj(o("s" => o("type" => "string", "nullable" => true),
+                     "t" => o("anyOf" => [o("type" => "string"), o("type" => "null")])); required=["s", "t"]),
+        "Foo-Bar" => obj(o("a" => o("type" => "integer"))), "Foo_Bar" => obj(o("b" => o("type" => "string"))))
+    for (i, n) in enumerate(reserved)
+        schemas[n] = obj(o("v" => o("type" => "integer")))
+        paths["/r$i"] = o("get" => o("operationId" => n,
+            "parameters" => Any[o("name" => n, "in" => "query", "schema" => o("type" => "string"))],
+            "responses" => okref(n)))
+    end
+    doc = o("openapi" => "3.1.0", "info" => o("title" => "names", "version" => "1"),
+        "paths" => paths, "components" => o("schemas" => schemas))
+    src = OpenAPI.client(doc; name="NameClient")
+
+    # every Base/Core name the generated code uses is reserved, so no name taken
+    # from a document can shadow it
+    syms = Set{Symbol}()
+    collect!(x) = x isa Symbol ? push!(syms, x) : x isa Expr ? foreach(collect!, x.args) : nothing
+    collect!(Meta.parseall(src))
+    fromdoc = Set(["geta", "getn", "get_x", "get_x_2", "A", "B", "N", "Foo_Bar", "Foo_Bar_2"])
+    for sym in syms
+        name = String(sym)
+        (Base.isidentifier(name) && (isdefined(Base, sym) || isdefined(Core, sym))) || continue
+        name in fromdoc && continue
+        @test name in OpenAPI.RESERVED_NAMES
+    end
+
+    server = HTTP.serve!(recordrequest, "127.0.0.1", 0; listenany=true)
+    try
+        C = loadclient(doc, "http://127.0.0.1:$(HTTP.port(server))"; name="NameClient")
+        Base.invokelatest() do
+            # the cycle's closing field is untyped; the other side stays typed
+            @test fieldtype(C.B, :a) === Union{Nothing, Any}
+            @test fieldtype(C.A, :b) === Union{Nothing, C.B}
+            @test fieldtype(C.N, :s) === Union{Nothing, String}
+            @test fieldtype(C.N, :t) === Union{Nothing, String}
+            REPLY[] = """{"s": null, "t": null}"""
+            @test C.getn() == C.N(nothing, nothing)
+            @test fieldnames(C.Foo_Bar) == (:a,) && fieldnames(C.Foo_Bar_2) == (:b,)
+            C.get_x()
+            @test RECORDED[].target == "/x1"
+            C.get_x_2()
+            @test RECORDED[].target == "/x2"
+            # reserved names were renamed, and the renamed operations still work
+            REPLY[] = """{"v": 1}"""
+            for (i, n) in enumerate(reserved)
+                # the renamed function and argument, read from the generated signature
+                m = match(Regex("`GET /r$i`\n\"\"\"\nfunction (\\S+?)\\(; (\\S+?)::"), src)
+                @test m !== nothing && m.captures[1] != n && m.captures[2] != n
+                f = getfield(C, Symbol(m.captures[1]))
+                res = f(; (Symbol(m.captures[2]) => "q",)...)
+                @test RECORDED[].target == "/r$i?$(HTTP.escapeuri(n))=q"
+                @test getfield(res, :v) == 1
+            end
+            @test C.ApiError <: Exception
+        end
+    finally
+        REPLY[] = "{}"
+        close(server)
+    end
+end
+
 @testset "Servo integration end-to-end" begin
     router = ROUTER
 
