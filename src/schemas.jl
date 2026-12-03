@@ -27,11 +27,14 @@ uniontypes(T) = T isa Union ? [uniontypes(T.a); uniontypes(T.b)] : [T]
 """
     schemaof(registry, T) -> JSON.Object
 
-The JSON Schema for a Julia type. Primitives map directly; `Union`s become
-`oneOf` (with `Union{Nothing, T}` including a null schema); `Vector`/`Dict`
-map to arrays/objects; `NamedTuple`s become inline object schemas; named
-structs are registered in the components registry and referenced with `\$ref`;
-`Any` and abstract types become the empty (match-anything) schema.
+The JSON Schema for a Julia type, describing the JSON that `JSON.json` writes
+for its values. Primitives map directly; `UUID`, `VersionNumber`, and `Regex`
+are strings; `Union`s become `anyOf` (with `Union{Nothing, T}` including a null
+schema); `Vector`s and `Set`s map to arrays, `Dict`s to objects; `NamedTuple`s
+become inline object schemas; other structs are registered in the components
+registry by their fields and referenced with `\$ref`; `Any` and abstract types become the empty
+(match-anything) schema. A struct whose JSON form is customized (a
+`StructUtils.lower` method) is still described by its fields.
 """
 function schemaof(reg::SchemaRegistry, ::Type{T}) where {T}
     T === Any && return emptyschema()
@@ -47,19 +50,25 @@ function schemaof(reg::SchemaRegistry, ::Type{T}) where {T}
     T === Dates.DateTime && return obj("type" => "string", "format" => "date-time")
     T === Dates.Time && return obj("type" => "string", "format" => "time")
     (T <: AbstractString || T === Symbol || T === Char) && return obj("type" => "string")
-    T isa Union && return obj("oneOf" => Any[schemaof(reg, t) for t in uniontypes(T)])
+    T === Base.UUID && return obj("type" => "string", "format" => "uuid")
+    T === VersionNumber && return obj("type" => "string")
+    T === Regex && return obj("type" => "string", "format" => "regex")
+    # `anyOf`, not `oneOf`: a value may match several members (`Union{Date, String}`)
+    T isa Union && return obj("anyOf" => unique!(Any[schemaof(reg, t) for t in uniontypes(T)]))
     T <: Base.Enum && return obj("type" => "string", "enum" => Any[string(i) for i in instances(T)])
     T <: AbstractVector && return obj("type" => "array", "items" => schemaof(reg, eltype(T)))
+    T <: AbstractSet && return obj("type" => "array", "items" => schemaof(reg, eltype(T)), "uniqueItems" => true)
     T <: AbstractDict && return obj("type" => "object", "additionalProperties" => schemaof(reg, valtype(T)))
     T <: Tuple && return obj("type" => "array")
     T <: NamedTuple && isconcretetype(T) && return objectschema(reg, T)
     if isstructtype(T) && isconcretetype(T)
         name = get(reg.seen, T, nothing)
         if name === nothing
-            name = string(nameof(T))
+            base = componentname(T)
+            name = base
             i = 2
             while haskey(reg.schemas, name)
-                name = string(nameof(T), "_", i)
+                name = string(base, "_", i)
                 i += 1
             end
             reg.seen[T] = name
@@ -71,6 +80,9 @@ function schemaof(reg::SchemaRegistry, ::Type{T}) where {T}
     end
     return emptyschema()
 end
+
+# OpenAPI restricts component names to `^[a-zA-Z0-9._-]+$`
+componentname(T) = replace(string(nameof(T)), r"[^a-zA-Z0-9._-]" => "_")
 
 function objectschema(reg::SchemaRegistry, ::Type{T}) where {T}
     props = JSON.Object{String, Any}()

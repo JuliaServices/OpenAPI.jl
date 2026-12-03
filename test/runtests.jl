@@ -22,6 +22,12 @@ struct TNode
     next::Union{Nothing, TNode}
 end
 
+struct TTagged
+    id::Base.UUID
+    tags::Set{String}
+    version::VersionNumber
+end
+
 struct BearerAuth <: Servo.AuthScheme
     token::String
 end
@@ -48,6 +54,10 @@ end
 # named catch-all: documented as the `/api/docs/{page}` template
 Servo.@GET ROUTER "/api/docs/{page...}" public function docpage(page::String)
     (; page)
+end
+# types JSON.jl writes as strings and arrays rather than by their fields
+Servo.@GET ROUTER "/api/tagged" public function tagged()
+    TTagged(Base.UUID("a1b2c3d4-0000-4000-8000-000000000000"), Set(["a", "b"]), v"1.2.3")
 end
 # raw handler: documented with its captures, response unknown
 Servo.register!(ROUTER, :GET, "/api/ping/{name}", req -> "pong:$(Servo.pathparams()[:name])";
@@ -97,8 +107,25 @@ end
     @test getschema(reg, TColor)["enum"] == ["tred", "tgreen", "tblue"]
 
     nullable = getschema(reg, Union{Nothing, Int})
-    @test haskey(nullable, "oneOf")
-    @test OpenAPI.obj("type" => "null") in nullable["oneOf"]
+    @test haskey(nullable, "anyOf")
+    @test OpenAPI.obj("type" => "null") in nullable["anyOf"]
+    # anyOf, because one value may match several members; duplicates collapse
+    @test length(getschema(reg, Union{Date, String})["anyOf"]) == 2
+    @test getschema(reg, Union{Nothing, Missing, Int})["anyOf"] ==
+        [OpenAPI.obj("type" => "null"), OpenAPI.obj("type" => "integer", "format" => "int64")]
+
+    # types JSON.jl writes in a form other than their fields
+    @test getschema(reg, Base.UUID) == OpenAPI.obj("type" => "string", "format" => "uuid")
+    @test getschema(reg, VersionNumber) == OpenAPI.obj("type" => "string")
+    @test getschema(reg, Set{String}) == OpenAPI.obj("type" => "array",
+        "items" => OpenAPI.obj("type" => "string"), "uniqueItems" => true)
+    @test !haskey(reg.schemas, "UUID") && !haskey(reg.schemas, "Set")
+
+    # component names are limited to OpenAPI's ^[a-zA-Z0-9._-]+$
+    @eval struct Résumé
+        title::String
+    end
+    @test getschema(reg, Résumé) == OpenAPI.obj("\$ref" => "#/components/schemas/R_sum_")
 
     # named tuples become inline object schemas
     nt = getschema(reg, typeof((; ok = true, n = 1)))
@@ -444,7 +471,7 @@ end
     # static: operations & document straight from the router
     sops = OpenAPI.operations(router)
     # openapi discovery endpoint + the anonymous-wildcard route are skipped
-    @test length(sops) == 6
+    @test length(sops) == 7
     byid = Dict(op.id => op for op in sops)
     @test byid["getwidget"].responsetype == TWidget
     @test byid["getwidget"].params[1].location == :path
@@ -477,7 +504,7 @@ end
         @test !haskey(rdoc["paths"], "/openapi.json")
         @test Set(keys(rdoc["paths"])) ==
             Set(["/api/widgets/{id}", "/api/orders", "/api/secret",
-                 "/api/docs/{page}", "/api/ping/{name}"])
+                 "/api/docs/{page}", "/api/tagged", "/api/ping/{name}"])
 
         # generate a client from the running app's document and call through it
         dir = mktempdir()
@@ -501,6 +528,13 @@ end
         @test res.ok == true && res.count == 3
 
         @test Base.@invokelatest(C.rmwidget(5)) === nothing
+
+        # UUID, Set, and VersionNumber fields decode from the strings and arrays
+        # the server writes
+        t = Base.@invokelatest C.tagged()
+        @test t.id == "a1b2c3d4-0000-4000-8000-000000000000"
+        @test sort(t.tags) == ["a", "b"]
+        @test t.version == "1.2.3"
 
         # catch-all endpoint through the generated client (single-segment value;
         # multi-segment values don't survive the client's percent-encoding)
