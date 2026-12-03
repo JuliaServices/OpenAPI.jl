@@ -465,6 +465,85 @@ end
     end
 end
 
+@testset "generated client security schemes" begin
+    o = OpenAPI.obj
+    getop(id; security=nothing, params=Any[]) = (x = o("operationId" => id, "parameters" => params,
+        "responses" => o("200" => o("description" => "ok"))); security === nothing || (x["security"] = security); o("get" => x))
+    req(names...) = o((n => String[] for n in names)...)
+    doc = o("openapi" => "3.1.0", "info" => o("title" => "auth", "version" => "1"),
+        "security" => [req("bearer")],
+        "paths" => o(
+            "/inherit" => getop("inherit"),                    # the document's requirement
+            "/public" => getop("public"; security=[]),          # explicitly none
+            "/key" => getop("key"; security=[req("key")]),
+            "/qkey" => getop("qkey"; security=[req("qkey")],
+                params=Any[o("name" => "x", "in" => "query", "schema" => o("type" => "string"))]),
+            "/ckey" => getop("ckey"; security=[req("ckey")]),
+            "/basic" => getop("basic"; security=[req("basic")]),
+            "/either" => getop("either"; security=[req("key"), req("oauth")]),
+            "/both" => getop("both"; security=[req("key", "qkey")]),
+            "/optional" => getop("optional"; security=[o(), req("key")]),
+            "/mtls" => getop("mtls"; security=[req("mtls")])),
+        "components" => o("securitySchemes" => o(
+            "bearer" => o("type" => "http", "scheme" => "bearer"),
+            "key" => o("type" => "apiKey", "in" => "header", "name" => "X-API-Key"),
+            "qkey" => o("type" => "apiKey", "in" => "query", "name" => "api_key"),
+            "ckey" => o("type" => "apiKey", "in" => "cookie", "name" => "sid"),
+            "basic" => o("type" => "http", "scheme" => "basic"),
+            "oauth" => o("type" => "oauth2", "flows" => o()),
+            "mtls" => o("type" => "mutualTLS"))))
+    src = OpenAPI.client(doc; name="AuthClient")
+    # the auth helpers use only reserved Base/Core names
+    syms = Set{Symbol}()
+    collect!(x) = x isa Symbol ? push!(syms, x) : x isa Expr ? foreach(collect!, x.args) : nothing
+    collect!(Meta.parseall(src))
+    for sym in syms
+        name = String(sym)
+        (Base.isidentifier(name) && (isdefined(Base, sym) || isdefined(Core, sym))) || continue
+        @test name in OpenAPI.RESERVED_NAMES
+    end
+
+    server = HTTP.serve!(recordrequest, "127.0.0.1", 0; listenany=true)
+    try
+        C = loadclient(doc, "http://127.0.0.1:$(HTTP.port(server))"; name="AuthClient")
+        Base.invokelatest() do
+            sent(f; kw...) = (f(; kw...); RECORDED[])
+            auth(r) = get(r.headers, "authorization", nothing)
+            @test auth(sent(C.inherit)) === nothing  # no credential yet
+
+            C.authorization!("T")
+            @test auth(sent(C.inherit)) == "Bearer T"
+            @test auth(sent(C._public)) === nothing  # `public` is a keyword
+            r = sent(C.key)
+            @test r.headers["x-api-key"] == "T" && auth(r) === nothing
+            @test sent(C.qkey; x="1").target == "/qkey?x=1&api_key=T"
+            @test sent(C.ckey).headers["cookie"] == "sid=T"
+            @test auth(sent(C.basic)) == "Basic T"
+            @test sent(C.either).headers["x-api-key"] == "T"
+            r = sent(C.both)
+            @test r.headers["x-api-key"] == "T" && r.target == "/both?api_key=T"
+            @test sent(C.optional).headers["x-api-key"] == "T"
+            r = sent(C.mtls)
+            @test auth(r) === nothing && !haskey(r.headers, "x-api-key")
+
+            # per-scheme credentials take precedence; alternatives fall through
+            C.authorization!(nothing)
+            C.authorization!("oauth", "O")
+            r = sent(C.either)
+            @test auth(r) == "Bearer O" && !haskey(r.headers, "x-api-key")
+            @test !haskey(sent(C.optional).headers, "x-api-key")  # anonymous allowed
+            C.authorization!("D")
+            C.authorization!("key", "K")
+            @test sent(C.key).headers["x-api-key"] == "K"
+            @test auth(sent(C.inherit)) == "Bearer D"
+            C.authorization!("key", nothing)
+            @test sent(C.key).headers["x-api-key"] == "D"
+        end
+    finally
+        close(server)
+    end
+end
+
 @testset "Servo integration end-to-end" begin
     router = ROUTER
 
